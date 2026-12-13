@@ -819,7 +819,22 @@ where
             }
         };
 
+        let asking = route.is_ask_redirect();
         match self.get_connection(route).await {
+            Ok((addr, mut conn)) if asking => {
+                let mut pipeline = crate::pipe();
+                pipeline.asking_prefix = true;
+                pipeline.add_command(Arc::unwrap_or_clone(cmd));
+                let result =
+                    conn.req_packed_commands(&pipeline, 1, 1)
+                        .await
+                        .and_then(|mut replies| {
+                            replies.pop().map(Response::Single).ok_or_else(|| {
+                                (ErrorKind::Parse, "Missing reply to ASK-redirected command").into()
+                            })
+                        });
+                (addr.into(), result)
+            }
             Ok((addr, mut conn)) => (
                 addr.into(),
                 conn.req_packed_command(&cmd).await.map(Response::Single),
@@ -830,18 +845,23 @@ where
 
     async fn try_pipeline_request(
         &self,
-        pipeline: Arc<crate::Pipeline>,
+        mut pipeline: Arc<crate::Pipeline>,
         offset: usize,
         count: usize,
         route: InternalSingleNodeRouting<C>,
     ) -> OperationResult {
+        let asking = route.is_ask_redirect();
         match self.get_connection(route).await {
-            Ok((addr, mut conn)) => (
-                OperationTarget::Node { address: addr },
-                conn.req_packed_commands(&pipeline, offset, count)
+            Ok((addr, mut conn)) => {
+                if asking {
+                    Arc::make_mut(&mut pipeline).asking_prefix = true;
+                }
+                let result = conn
+                    .req_packed_commands(&pipeline, offset + usize::from(asking), count)
                     .await
-                    .map(Response::Multiple),
-            ),
+                    .map(Response::Multiple);
+                (addr.into(), result)
+            }
             Err(err) => (OperationTarget::NotFound, Err(err)),
         }
     }
@@ -941,7 +961,6 @@ where
     }
 
     async fn get_redirected_connection(&self, redirect: Redirect) -> RedisResult<(NodeAddress, C)> {
-        let asking = matches!(redirect, Redirect::Ask(_));
         let addr = match redirect {
             Redirect::Moved(addr) | Redirect::Ask(addr) => addr,
         };
@@ -952,18 +971,10 @@ where
             .0
             .get(&addr)
             .and_then(ConnState::connected);
-        let mut conn = match conn {
+        let conn = match conn {
             Some(conn) => conn,
             None => self.connect_check_and_add(&addr).await?,
         };
-        if asking {
-            let mut asking_cmd = crate::cmd::cmd("ASKING");
-            asking_cmd.skip_concurrency_limit = true;
-            conn.req_packed_command(&asking_cmd)
-                .await
-                .and_then(|value| value.extract_error())?;
-        }
-
         Ok((addr, conn))
     }
 

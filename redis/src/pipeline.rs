@@ -14,6 +14,7 @@ pub struct Pipeline {
     pub(crate) transaction_mode: bool,
     pub(crate) ignored_commands: HashSet<usize>,
     pub(crate) ignore_errors: bool,
+    pub(crate) asking_prefix: bool,
     /// Set for a pipeline that holds a single subscription command, to describe how the server
     /// will confirm it. See [`ExpectedConfirmations`].
     #[cfg(feature = "aio")]
@@ -77,6 +78,7 @@ impl Pipeline {
             transaction_mode: false,
             ignored_commands: HashSet::new(),
             ignore_errors: false,
+            asking_prefix: false,
             #[cfg(feature = "aio")]
             subscription_confirmations: None,
         }
@@ -158,7 +160,7 @@ impl Pipeline {
 
     /// Returns the encoded pipeline commands.
     pub fn get_packed_pipeline(&self) -> Vec<u8> {
-        encode_pipeline(&self.commands, self.transaction_mode)
+        encode_pipeline(self, self.transaction_mode)
     }
 
     /// Returns the number of commands currently queued by the usr in the pipeline.
@@ -211,17 +213,9 @@ impl Pipeline {
         }
 
         let response = if self.transaction_mode {
-            con.req_packed_commands(
-                &encode_pipeline(&self.commands, true),
-                self.commands.len() + 1,
-                1,
-            )?
+            con.req_packed_commands(&encode_pipeline(self, true), self.commands.len() + 1, 1)?
         } else {
-            con.req_packed_commands(
-                &encode_pipeline(&self.commands, false),
-                0,
-                self.commands.len(),
-            )?
+            con.req_packed_commands(&encode_pipeline(self, false), 0, self.commands.len())?
         };
 
         self.complete_request(response)
@@ -286,28 +280,36 @@ impl Pipeline {
     }
 }
 
-fn encode_pipeline(cmds: &[Cmd], atomic: bool) -> Vec<u8> {
+fn encode_pipeline(pipe: &Pipeline, atomic: bool) -> Vec<u8> {
     let mut rv = vec![];
-    write_pipeline(&mut rv, cmds, atomic);
+    write_pipeline(&mut rv, pipe, atomic);
     rv
 }
 
-fn write_pipeline(rv: &mut Vec<u8>, cmds: &[Cmd], atomic: bool) {
-    let cmds_len = cmds.iter().map(cmd_len).sum();
+fn write_pipeline(rv: &mut Vec<u8>, pipe: &Pipeline, atomic: bool) {
+    let prefix: &[u8] = if pipe.asking_prefix {
+        b"*1\r\n$6\r\nASKING\r\n"
+    } else {
+        b""
+    };
+    let cmds = &pipe.commands;
+    let cmds_len: usize = cmds.iter().map(cmd_len).sum();
 
     if atomic {
         let multi = cmd("MULTI");
         let exec = cmd("EXEC");
-        rv.reserve(cmd_len(&multi) + cmd_len(&exec) + cmds_len);
+        rv.reserve(prefix.len() + cmd_len(&multi) + cmd_len(&exec) + cmds_len);
 
+        rv.extend_from_slice(prefix);
         multi.write_packed_command_preallocated(rv);
         for cmd in cmds {
             cmd.write_packed_command_preallocated(rv);
         }
         exec.write_packed_command_preallocated(rv);
     } else {
-        rv.reserve(cmds_len);
+        rv.reserve(prefix.len() + cmds_len);
 
+        rv.extend_from_slice(prefix);
         for cmd in cmds {
             cmd.write_packed_command_preallocated(rv);
         }
